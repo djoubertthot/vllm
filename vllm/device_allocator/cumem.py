@@ -191,6 +191,9 @@ class CuMemAllocator:
                 "fall back to pageable memory.",
                 error,
             )
+        if sys.platform == "win32":
+            # No MAP_PRIVATE on Windows; an anonymous mapping is already private.
+            return torch.frombuffer(mmap.mmap(-1, size_in_bytes), dtype=torch.uint8)
         return torch.frombuffer(
             mmap.mmap(-1, size_in_bytes, flags=mmap.MAP_PRIVATE), dtype=torch.uint8
         )

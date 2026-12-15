@@ -5,9 +5,9 @@
 from __future__ import annotations
 
 import ctypes
-import fcntl
 import mmap
 import os
+import sys
 import weakref
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -19,6 +19,11 @@ from vllm.preload.ipc_backends.base import StorageRecord, storage_bytes
 from vllm.preload.ipc_backends.serial_utils import SharedFileDescriptor
 from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
+
+if sys.platform != "win32":
+    # memfd sharing is Linux-only; the module is still imported on Windows
+    # through model_loader -> preload.protocol.
+    import fcntl
 
 
 def _unregister(runtime: DeviceRuntime, mapping: mmap.mmap) -> None:
