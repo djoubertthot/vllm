@@ -4,11 +4,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::ops::{Deref, Range};
+#[cfg(unix)]
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+#[cfg(unix)]
 use std::os::unix::net::UnixListener as StdUnixListener;
 use std::time::Duration;
 
 use bytes::Bytes;
+
+/// Python passes inherited listener descriptors as plain integers. Windows has
+/// no POSIX descriptor inheritance, so keep the type for the shared signature.
+#[cfg(not(unix))]
+type RawFd = i32;
 use enum_as_inner::EnumAsInner;
 use futures::StreamExt as _;
 use thiserror_ext::AsReport;
@@ -509,6 +516,7 @@ pub(crate) impl<S: Socket> S {
 }
 
 /// Adopt the inherited listener `fd` for the socket of `role`.
+#[cfg(unix)]
 fn adopt_listener(role: &str, fd: RawFd) -> Result<zeromq::Listener> {
     if fd < 0 || unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
         return Err(Error::InvalidClientConfig {
@@ -552,6 +560,17 @@ pub(crate) async fn within_ready_timeout<T>(
         return Ok(future.await);
     };
     timeout(ready_timeout, future).await.map_err(|_| on_timeout(ready_timeout))
+}
+
+/// Python's `Popen(pass_fds=...)` handoff does not exist on Windows, so the
+/// bootstrapped frontend path cannot receive inherited ZMQ listeners there.
+#[cfg(not(unix))]
+fn adopt_listener(role: &str, fd: RawFd) -> Result<zeromq::Listener> {
+    Err(Error::InvalidClientConfig {
+        message: format!(
+            "inherited {role} ZMQ listener fd {fd} is not supported by the Rust frontend on Windows"
+        ),
+    })
 }
 
 /// Bind new input and output sockets.
@@ -876,6 +895,7 @@ pub async fn run_input_watch_loop(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::os::fd::IntoRawFd;
     use std::time::Duration;
 
@@ -924,6 +944,13 @@ mod tests {
         output_task.await.unwrap();
     }
 
+    #[cfg(not(unix))]
+    #[test]
+    fn inherited_listener_is_rejected_on_windows() {
+        let error = adopt_listener("input", 3).expect_err("inherited fds are unsupported");
+        assert!(error.to_string().contains("not supported"), "{error}");
+    }
+
     #[tokio::test]
     async fn bind_local_sockets_resolves_zero_port_bindings() {
         let (input_address, _input_socket, output_address, _output_socket) =
@@ -934,6 +961,7 @@ mod tests {
         assert_ne!(input_address, output_address);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn inherited_tcp_listener_is_adopted_without_rebinding() {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind listener");
@@ -949,6 +977,7 @@ mod tests {
         assert!(router.close().await.is_empty());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn inherited_unix_listener_is_adopted_without_rebinding() {
         let path = std::env::temp_dir().join(format!(

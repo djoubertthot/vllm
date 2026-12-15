@@ -32,6 +32,13 @@ from vllm.v1.kv_offload.cpu.shared_offload_region import (
     _wait_for_file_size,
 )
 
+MMAP_ROOT = tempfile.gettempdir() if os.name == "nt" else "/dev/shm"
+POSIX_ONLY = pytest.mark.skipif(
+    os.name == "nt",
+    reason="POSIX mmap/unlink semantics; Windows keeps a single mapped file",
+)
+
+
 # ---------------------------------------------------------------------------
 # Helpers / fixtures
 # ---------------------------------------------------------------------------
@@ -524,6 +531,7 @@ def region_dir():
         yield d
 
 
+@POSIX_ONLY
 def test_mmap_path_places_every_segment_file(iid, region_dir, monkeypatch):
     """With mmap_path, every segment file is created there and nothing at the
     per-engine path, and cleanup removes them all."""
@@ -550,6 +558,7 @@ def test_mmap_path_places_every_segment_file(iid, region_dir, monkeypatch):
     assert not any(os.path.exists(p) for p, _, _ in segments)
 
 
+@POSIX_ONLY
 @pytest.mark.parametrize(
     "custom_path", [False, True], ids=["engine-path", "custom-path"]
 )
@@ -571,6 +580,7 @@ def test_restart_with_orphaned_segment(iid, tmp_path, monkeypatch, custom_path):
             assert old.mmap_obj[-1] == 42
 
 
+@POSIX_ONLY
 @pytest.mark.parametrize("relative", [False, True])
 def test_mmap_path_checks_free_space_where_the_region_lives(
     iid, region_dir, monkeypatch, relative
@@ -590,6 +600,7 @@ def test_mmap_path_checks_free_space_where_the_region_lives(
     )
 
 
+@POSIX_ONLY
 def test_madvise_success_selects_madvise_population(iid, monkeypatch):
     """A successful probe must keep using MADV_POPULATE_WRITE — the fallback
     helper must never be invoked on a kernel that accepts the advice.
@@ -629,6 +640,7 @@ def test_madvise_success_selects_madvise_population(iid, monkeypatch):
         )
 
 
+@POSIX_ONLY
 @pytest.mark.parametrize(
     "shard, expected",
     [((1, 2), [(3 * PAGE_SIZE, 3 * PAGE_SIZE)]), ((3, 4), [])],
@@ -641,7 +653,7 @@ def test_populate_shard_prefaults_only_its_share(iid, monkeypatch, shard, expect
     madvise_calls: list[tuple[int, int]] = []
 
     def populate(mm, off, ln):
-        assert not os.path.exists(f"/dev/shm/vllm_offload_{iid}.mmap")
+        assert not os.path.exists(os.path.join(MMAP_ROOT, f"vllm_offload_{iid}.mmap"))
         madvise_calls.append((off, ln))
 
     monkeypatch.setattr(sor, "_madvise_populate_write", populate)
@@ -658,6 +670,7 @@ def test_populate_shard_prefaults_only_its_share(iid, monkeypatch, shard, expect
         assert barrier.call_count == 2
 
 
+@POSIX_ONLY
 def test_deferred_prefault_fills_worker_slots(iid):
     with _region(iid, num_chunks=3, num_workers=2, rank=1, populate=False) as r:
         assert not any(_page_residency(r.mmap_obj, r.total_size_bytes))
@@ -669,6 +682,7 @@ def test_deferred_prefault_fills_worker_slots(iid):
             assert all(resident[first : last + 1])
 
 
+@POSIX_ONLY
 def test_deferred_prefault_shard_covers_region_from_its_share(iid):
     """Workers that share every byte pin all of it, so each pre-faults all of
     it, starting at its own share."""
@@ -680,6 +694,7 @@ def test_deferred_prefault_shard_covers_region_from_its_share(iid):
         assert all(_page_residency(r.mmap_obj, r.total_size_bytes))
 
 
+@POSIX_ONLY
 def test_madvise_einval_selects_fallback_for_ranked_region(iid, monkeypatch):
     """An EINVAL probe must select fallback for every ranked chunk."""
     from vllm.v1.kv_offload.cpu import shared_offload_region as sor
@@ -705,6 +720,7 @@ def test_madvise_einval_selects_fallback_for_ranked_region(iid, monkeypatch):
         ]
 
 
+@POSIX_ONLY
 def test_madvise_einval_selects_fallback_for_unranked_region(iid, monkeypatch):
     """An EINVAL probe must select fallback for the whole unranked region."""
     from vllm.v1.kv_offload.cpu import shared_offload_region as sor
@@ -756,6 +772,7 @@ def test_fallback_populate_write_preserves_bytes_and_faults_pages():
         mmap_obj.close()
 
 
+@POSIX_ONLY
 def test_madvise_unexpected_oserror_propagates(iid, monkeypatch):
     """Only EINVAL triggers the fallback.  Other OSErrors (e.g. EIO) must
     propagate out of __init__, not be silently masked by the fallback branch.
@@ -774,6 +791,7 @@ def test_madvise_unexpected_oserror_propagates(iid, monkeypatch):
     assert exc_info.value.errno == errno.EIO
 
 
+@POSIX_ONLY
 def test_madvise_efault_raises_shm_diagnostic():
     """EFAULT from MADV_POPULATE_WRITE (a full tmpfs) becomes an OSError naming
     /dev/shm, chained to the original error; EINVAL passes through."""
@@ -795,6 +813,7 @@ def test_madvise_efault_raises_shm_diagnostic():
     assert einval_info.value is einval
 
 
+@POSIX_ONLY
 def test_segmented_region_maps_files_back_to_back(iid, monkeypatch):
     """Rows split over three shm files mapped back to back: each worker sees
     the other's writes in every file, and the creator removes every file."""
@@ -1028,7 +1047,7 @@ def test_multiprocess_race_construct_and_write(iid):
         assert r["error"] is None, f"rank {rank}: {r['error']}"
 
     # Read the raw file while all workers still hold it open.
-    mmap_path = f"/dev/shm/vllm_offload_{iid}.mmap"
+    mmap_path = os.path.join(MMAP_ROOT, f"vllm_offload_{iid}.mmap")
     with open(mmap_path, "rb") as f:
         raw = f.read()
 
@@ -1216,6 +1235,7 @@ def test_wait_for_file_size_timeout(tmp_path):
         os.close(fd)
 
 
+@POSIX_ONLY
 @pytest.mark.skip_global_cleanup
 def test_wait_for_file_size_rejects_unlinked_file(tmp_path):
     path = tmp_path / "unlinked.mmap"
@@ -1234,7 +1254,9 @@ def test_wait_for_file_size_rejects_unlinked_file(tmp_path):
 
 
 @pytest.mark.skip_global_cleanup
-@pytest.mark.skipif(not os.path.isdir("/dev/shm"), reason="requires /dev/shm")
+@pytest.mark.skipif(
+    os.name != "nt" and not os.path.isdir("/dev/shm"), reason="requires /dev/shm"
+)
 def test_creator_memory_check_runs_only_for_creator(iid):
     checked_sizes: list[int] = []
     creator = SharedOffloadRegion(
@@ -1265,12 +1287,13 @@ def test_creator_memory_check_runs_only_for_creator(iid):
         _cleanup_file(creator.mmap_path)
 
 
+@POSIX_ONLY
 def test_insufficient_space_raises_clear_error(monkeypatch):
     """A failed creator capacity check must clean up and give a clear error."""
     import vllm.v1.kv_offload.cpu.shared_offload_region as region
 
     engine_id = str(uuid.uuid4())
-    mmap_path = f"/dev/shm/vllm_offload_{engine_id}.mmap"
+    mmap_path = os.path.join(MMAP_ROOT, f"vllm_offload_{engine_id}.mmap")
     # A real fd and a real file keep os.fstat/os.stat unpatched: patching those
     # process-wide breaks unrelated machinery that runs during the test.
     fd = os.open(mmap_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
@@ -1319,7 +1342,7 @@ def test_ftruncate_failure_removes_newly_created_file(monkeypatch):
     import vllm.v1.kv_offload.cpu.shared_offload_region as region
 
     engine_id = str(uuid.uuid4())
-    mmap_path = f"/dev/shm/vllm_offload_{engine_id}.mmap"
+    mmap_path = os.path.join(MMAP_ROOT, f"vllm_offload_{engine_id}.mmap")
     mock_unlink = MagicMock()
     mock_close = MagicMock()
     fd = os.open(mmap_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
@@ -1358,6 +1381,7 @@ def test_ftruncate_failure_removes_newly_created_file(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+@POSIX_ONLY
 def test_cleanup_keeps_region_mapped_while_buffers_are_exported(iid):
     """A native user's buffer export must block unmapping -- unmapping under it
     would let the NIC write into reused address space. The pathname still goes."""
@@ -1393,6 +1417,7 @@ def test_cleanup_keeps_kv_memoryview_valid(iid):
         _cleanup_file(region.mmap_path)
 
 
+@POSIX_ONLY
 def test_private_region_unlinked_once_mapped(iid):
     """A private region has no joiners, so its name is dropped without a
     barrier while the mapping stays valid."""
@@ -1419,10 +1444,11 @@ def test_private_region_unlinked_once_mapped(iid):
         _cleanup_file(path)
 
 
+@POSIX_ONLY
 def test_backing_file_unlinked_after_barrier(iid):
     """The file must exist until the barrier releases (late joiners need the
     name) and be gone right after, so no exit path can leak it."""
-    path = f"/dev/shm/vllm_offload_{iid}.mmap"
+    path = os.path.join(MMAP_ROOT, f"vllm_offload_{iid}.mmap")
     seen_at_barrier = []
 
     region = _make_region(
@@ -1492,7 +1518,7 @@ def test_unlink_owner_tolerates_path_removed_by_peer(iid):
 def test_barrier_failure_unlinks_local_owner_and_raises(iid, populate_shard):
     """A failed rendezvous must remove the local owner's file and re-raise, not
     leave a stub that wedges the next start in _wait_for_file_size."""
-    path = f"/dev/shm/vllm_offload_{iid}.mmap"
+    path = os.path.join(MMAP_ROOT, f"vllm_offload_{iid}.mmap")
     with pytest.raises(RuntimeError, match="peer died"):
         _make_region(
             iid,
@@ -1504,7 +1530,7 @@ def test_barrier_failure_unlinks_local_owner_and_raises(iid, populate_shard):
 
 def test_join_only_refuses_to_create(iid):
     """A join-only opener removes the empty file it won with O_EXCL."""
-    path = f"/dev/shm/vllm_offload_{iid}.mmap"
+    path = os.path.join(MMAP_ROOT, f"vllm_offload_{iid}.mmap")
     with pytest.raises(RuntimeError, match="must already exist"):
         _make_region(iid, join_only=True, unlink_owner=True, populate=False)
     assert not os.path.exists(path)
@@ -1562,12 +1588,13 @@ def test_joiner_preserves_replacement_after_open(iid, tmp_path, monkeypatch):
         assert path.read_bytes() == b"replacement"
 
 
+@POSIX_ONLY
 @pytest.mark.parametrize("replicated", [False, True])
 def test_mp_barrier_unlinks_file_and_survives_sigkill(iid, replicated):
     """With a real cross-process barrier every worker maps one shared inode,
     the name is gone while they run, and SIGKILL leaks nothing."""
     num_workers = 2
-    path = f"/dev/shm/vllm_offload_{iid}.mmap"
+    path = os.path.join(MMAP_ROOT, f"vllm_offload_{iid}.mmap")
     ctx = get_mp_context()
     barrier = ctx.Barrier(num_workers)
     done_queue = ctx.Queue()
@@ -1600,6 +1627,7 @@ def test_mp_barrier_unlinks_file_and_survives_sigkill(iid, replicated):
 
 
 @pytest.mark.skipif(not os.path.isdir("/dev/shm"), reason="requires /dev/shm")
+@POSIX_ONLY
 @pytest.mark.parametrize("local_world_size", [4, 2])
 def test_mp_hisparse_host_pool_is_shared_per_node(iid, local_world_size):
     """TP ranks map one HiSparse host pool per node, created, fully populated
@@ -1646,6 +1674,7 @@ def test_mp_hisparse_host_pool_is_shared_per_node(iid, local_world_size):
     assert leaked_files() == [], "SIGKILL must not leak the files"
 
 
+@POSIX_ONLY
 @pytest.mark.parametrize(
     "failure_phase,populate_shard",
     [("shm", None), ("memory", None)]
@@ -1673,7 +1702,7 @@ def test_setup_failure_before_barrier_releases_peers(
             "_get_populate_write_fn",
             failure if failure_phase == "probe" else lambda mm: populate,
         )
-    path = f"/dev/shm/vllm_offload_{iid}.mmap"
+    path = os.path.join(MMAP_ROOT, f"vllm_offload_{iid}.mmap")
     seen_at_barrier = []
     barrier = MagicMock(
         side_effect=lambda: seen_at_barrier.append(os.path.exists(path))
@@ -1703,7 +1732,7 @@ def test_setup_failure_before_barrier_releases_peers(
 def test_mmap_failure_unlinks_initialized_file_before_releasing_peers(iid, monkeypatch):
     """A failed initialization must drop its file before arriving
     at the barrier, so the next start does not land on a stale file."""
-    path = f"/dev/shm/vllm_offload_{iid}.mmap"
+    path = os.path.join(MMAP_ROOT, f"vllm_offload_{iid}.mmap")
     monkeypatch.setattr("mmap.mmap", MagicMock(side_effect=OSError("mmap")))
     seen_at_barrier = []
 
@@ -1713,6 +1742,7 @@ def test_mmap_failure_unlinks_initialized_file_before_releasing_peers(iid, monke
     assert seen_at_barrier == [False], "file must be gone before peers release"
 
 
+@POSIX_ONLY
 @pytest.mark.parametrize("failure_phase", ["shm", "population"])
 def test_barrier_release_failure_keeps_original_error(iid, monkeypatch, failure_phase):
     """When releasing the peers fails too, the setup error that explains the
@@ -1738,4 +1768,4 @@ def test_barrier_release_failure_keeps_original_error(iid, monkeypatch, failure_
         )
 
     assert barrier.call_count == (2 if failure_phase == "population" else 1)
-    assert not os.path.exists(f"/dev/shm/vllm_offload_{iid}.mmap")
+    assert not os.path.exists(os.path.join(MMAP_ROOT, f"vllm_offload_{iid}.mmap"))

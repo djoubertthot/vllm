@@ -516,7 +516,7 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "int cache_block_size, Tensor? position_ids=None, "
       "Tensor? cos_sin_cache=None) -> ()");
 
-#ifndef USE_ROCM
+#if !defined(USE_ROCM) && !defined(_WIN32)
   ops.def(
       "minimax_allreduce_rms_qk("
       "Tensor qkv, Tensor norm_weight_q, Tensor norm_weight_k, "
@@ -955,8 +955,10 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, ops) {
            TORCH_BOX(&fused_kimi_k3_mla_decode_q_concat_kv_cache_fp8_insert));
   ops.impl("fused_kimi_k3_mla_decode_q_concat_ds_mla_insert",
            TORCH_BOX(&fused_kimi_k3_mla_decode_q_concat_ds_mla_insert));
-#ifndef USE_ROCM
+#if !defined(USE_ROCM) && !defined(_WIN32)
   ops.impl("minimax_allreduce_rms_qk", TORCH_BOX(&minimax_allreduce_rms_qk));
+#endif
+#ifndef USE_ROCM
   ops.impl("fused_qknorm_rope_cache",
            TORCH_BOX(&vllm::fused_qknorm_rope_cache));
 #endif

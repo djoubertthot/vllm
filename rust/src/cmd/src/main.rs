@@ -23,6 +23,7 @@ use vllm_tracing::LogLevel;
 
 use crate::cli::{ArgsJsonError, BenchCommand, Cli, Command, frontend_ipc_handshake_address};
 
+#[cfg(not(windows))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -63,6 +64,7 @@ enum ShutdownReason {
 }
 
 /// Cancellation token tripped by Ctrl-C or SIGTERM.
+#[cfg(unix)]
 fn shutdown_signal() -> CancellationToken {
     use tokio::signal::unix::{SignalKind, signal};
 
@@ -83,16 +85,34 @@ fn shutdown_signal() -> CancellationToken {
     token
 }
 
+/// Windows has no SIGTERM: Ctrl-C (console or `GenerateConsoleCtrlEvent`)
+/// trips the token.
+#[cfg(windows)]
+fn shutdown_signal() -> CancellationToken {
+    let token = CancellationToken::new();
+    let shutdown = token.clone();
+
+    tokio::spawn(async move {
+        tokio::signal::ctrl_c().await.expect("failed to install Ctrl-C signal handler");
+        info!("received shutdown signal (Ctrl-C), shutting down...");
+        shutdown.cancel();
+    });
+
+    token
+}
+
 /// Open-file soft limit the API server raises to, as Python's `set_ulimit`.
 ///
 /// Not the hard limit: the managed engine and its workers inherit it, and
 /// Python runs them at this value unless the inherited soft limit is higher.
+#[cfg(unix)]
 const TARGET_NOFILE_SOFT_LIMIT: u64 = 65535;
 
 /// Raise the open-file soft limit (`RLIMIT_NOFILE`) to
 /// [`TARGET_NOFILE_SOFT_LIMIT`], within the hard limit, so high-concurrency
 /// serving does not hit `EMFILE` under a 1024 default. A higher soft limit is
 /// kept.
+#[cfg(unix)]
 fn raise_nofile_limit() {
     let prev_soft = match rlimit::Resource::NOFILE.get() {
         Ok((soft, _hard)) => soft,
@@ -115,6 +135,11 @@ fn raise_nofile_limit() {
         }
     }
 }
+
+/// Windows has no `RLIMIT_NOFILE`; the CRT and socket handle limits do not
+/// need raising for serving.
+#[cfg(windows)]
+fn raise_nofile_limit() {}
 
 fn main() -> ExitCode {
     let process_label =

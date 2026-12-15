@@ -24,7 +24,6 @@ libc.workspace = true
 llm-multimodal.workspace = true
 mime.workspace = true
 notify.workspace = true
-openssl.workspace = true
 paste.workspace = true
 pin-project-lite.workspace = true
 prost.workspace = true
@@ -41,9 +40,7 @@ socket2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 thiserror-ext.workspace = true
-tls-listener.workspace = true
 tokio.workspace = true
-tokio-openssl.workspace = true
 tokio-util.workspace = true
 tonic.workspace = true
 tonic-health.workspace = true
@@ -63,6 +60,18 @@ vllm-mm-cache.workspace = true
 vllm-proto.workspace = true
 vllm-text.workspace = true
 vllm-tracing.workspace = true
+
+# Windows builds vendor OpenSSL so the frontend does not depend on a system
+# OpenSSL installation.
+[target.'cfg(not(windows))'.dependencies]
+openssl.workspace = true
+tls-listener.workspace = true
+tokio-openssl.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+openssl = { workspace = true, features = ["vendored"] }
+tls-listener.workspace = true
+tokio-openssl.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true

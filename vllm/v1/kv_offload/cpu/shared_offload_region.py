@@ -7,6 +7,7 @@ import functools
 import mmap
 import os
 import shutil
+import tempfile
 import time
 from collections.abc import Callable, Iterator
 from ctypes import c_int, c_long, c_size_t, c_void_p
@@ -123,6 +124,8 @@ def _get_populate_write_fn(
     mmap_obj: mmap.mmap,
 ) -> Callable[[mmap.mmap, int, int], None]:
     """Select the pre-faulting method once for this mmap."""
+    if os.name == "nt":
+        return _fallback_populate_write
     try:
         _madvise_populate_write(mmap_obj, 0, mmap.PAGESIZE)
     except OSError as e:
@@ -145,6 +148,27 @@ def _libc_madvise() -> Callable[[int, int, int], int]:
     return madvise_fn
 
 
+def _wait_for_path_size(path: str, expected_size: int, timeout: float = 30.0) -> None:
+    """Wait for a creator to resize a file before opening it on Windows.
+
+    Opening the zero-length file from another Windows process can prevent the
+    creator from resizing it. Polling by path keeps joiners from acquiring a
+    file handle until initialization is complete.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            if os.path.getsize(path) >= expected_size:
+                return
+        except FileNotFoundError:
+            pass
+        if time.monotonic() > deadline:
+            raise TimeoutError(
+                f"Timed out waiting for mmap file {path} to reach {expected_size} bytes"
+            )
+        time.sleep(0.005)
+
+
 class SharedOffloadRegion:
     """Single mmap-backed memory region shared across all workers for a
     vLLM instance.  Workers coordinate via the filesystem: the first worker
@@ -153,11 +177,13 @@ class SharedOffloadRegion:
     size.  Each worker then mmap()s the full file.
 
     File path: `mmap_path` if given, and `engine_id` is then unused;
-    otherwise /dev/shm/vllm_offload_{engine_id}.mmap.  Further segment files
-    add a `.{i}` suffix.  When a barrier is given, the path is unlinked once
+    otherwise /dev/shm/vllm_offload_{engine_id}.mmap on POSIX, or the system
+    temporary directory on Windows.  Further segment files add a `.{i}`
+    suffix.  On POSIX, when a barrier is given, the path is unlinked once
     every worker has mapped the file, so the kernel reclaims the memory when
     the last worker exits, no matter how it exits; mappings taken before the
-    unlink stay valid.
+    unlink stay valid.  Windows cannot delete a mapped file, so the creator
+    removes it in ``cleanup()`` instead.
 
     Regions opened at the same `mmap_path` share its files.  The caller owns
     files at a custom path: pass no barrier to keep them for later openers.
@@ -166,6 +192,8 @@ class SharedOffloadRegion:
     share, for layouts where every worker maps the same bytes. The barrier
     also waits for all shards to finish pre-faulting before returning.
     `num_segments` splits backing files beneath the contiguous mapping.
+    Windows always uses one backing file because remapping segments relies on
+    POSIX ``mmap(MAP_FIXED)``.
     `populate=False` skips pre-faulting, for a mapper whose peers pre-fault
     every page or that calls prefault() later.
 
@@ -211,9 +239,13 @@ class SharedOffloadRegion:
         self.total_size_bytes = self.num_chunks * self._row_stride
         self.cpu_page_size = cpu_page_size
 
+        default_root = tempfile.gettempdir() if os.name == "nt" else SHM_PATH
         self.mmap_path = mmap_path or os.path.join(
-            SHM_PATH, f"vllm_offload_{engine_id}.mmap"
+            default_root, f"vllm_offload_{engine_id}.mmap"
         )
+        if os.name == "nt":
+            # Windows maps a single file; segmenting is a Linux shm construct.
+            num_segments = 1
         num_segments = min(num_segments, self.total_size_bytes // _MIN_SEGMENT_BYTES)
         alignment = 2 << 20 if num_chunks == 1 else self._row_stride
         segment_bytes = round_up(
@@ -229,6 +261,7 @@ class SharedOffloadRegion:
             for i, offset in enumerate(range(0, self.total_size_bytes, segment_bytes))
         ]
         self._mmap_identities: dict[str, tuple[int, int]] = {}
+        self._unlink_pending = False
         self.rank = rank
         self.fd: int | None = None
         self.mmap_obj: mmap.mmap | None = None
@@ -253,6 +286,8 @@ class SharedOffloadRegion:
             except FileExistsError:
                 # Joiner path — another worker won O_EXCL. Reopen and wait
                 # for the file to reach expected size.
+                if os.name == "nt":
+                    _wait_for_path_size(self.mmap_path, self._segments[0][2])
                 self.fd = os.open(self.mmap_path, os.O_RDWR)
                 _wait_for_file_size(self.fd, self._segments[0][2])
                 if not mmap_path or unlink_owner:
@@ -283,12 +318,13 @@ class SharedOffloadRegion:
                             os.unlink(path)
                 if creator_memory_check is not None:
                     creator_memory_check(self.total_size_bytes)
-                region_dir = os.path.dirname(os.path.abspath(self.mmap_path))
-                check_shm_free_space(
-                    self.total_size_bytes,
-                    shm_path=region_dir,
-                    allocation_name=f"CPU KV offload shared region in {region_dir}",
-                )
+                if os.name != "nt":
+                    region_dir = os.path.dirname(os.path.abspath(self.mmap_path))
+                    check_shm_free_space(
+                        self.total_size_bytes,
+                        shm_path=region_dir,
+                        allocation_name=f"CPU KV offload shared region in {region_dir}",
+                    )
                 for path, _, length in self._segments[1:]:
                     fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
                     try:
@@ -306,7 +342,12 @@ class SharedOffloadRegion:
                 )
 
             single = len(self._segments) == 1
-            if single:
+            if os.name == "nt":
+                assert single
+                self.mmap_obj = mmap.mmap(
+                    self.fd, self.total_size_bytes, access=mmap.ACCESS_WRITE
+                )
+            elif single:
                 self.mmap_obj = mmap.mmap(
                     self.fd,
                     self.total_size_bytes,
@@ -431,6 +472,11 @@ class SharedOffloadRegion:
 
     def _unlink(self) -> None:
         """Unlink only segment paths that still name this generation."""
+        if os.name == "nt" and (self.fd is not None or self.mmap_obj is not None):
+            # Windows cannot delete an open or mapped file:
+            # _cleanup_local_resources() unlinks once it has released both.
+            self._unlink_pending = True
+            return
         for path, _, _ in self._segments:
             identity = self._mmap_identities.get(path)
             if identity is None:
@@ -465,6 +511,11 @@ class SharedOffloadRegion:
 
     def prefault(self, offset: int, length: int) -> None:
         """Pre-fault a range without holding the GIL."""
+        if os.name == "nt":
+            # Windows has no madvise(MADV_POPULATE_WRITE): touch each page.
+            assert self.mmap_obj is not None
+            _fallback_populate_write(self.mmap_obj, offset, length)
+            return
         addr = self.base_tensor.data_ptr() + offset
         if _libc_madvise()(addr, length, _MADV_POPULATE_WRITE) == 0:
             return
@@ -641,6 +692,9 @@ class SharedOffloadRegion:
             except Exception:
                 logger.warning("Failed to close fd %s", self.fd, exc_info=True)
             self.fd = None
+        if self._unlink_pending and self.mmap_obj is None:
+            self._unlink_pending = False
+            self._unlink_for_abort()
 
     def _unlink_for_abort(self) -> None:
         try:
