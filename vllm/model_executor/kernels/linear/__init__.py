@@ -12,6 +12,7 @@ or kernel implementation, add it to this __init__.py to maintain
 import stability.
 """
 
+import sys
 from collections.abc import Callable
 from typing import Any, TypeVar
 
@@ -488,9 +489,13 @@ _POSSIBLE_FP8_KERNELS: dict[PlatformEnum, list[type[FP8ScaledMMLinearKernel]]] =
         FlashInferFP8ScaledMMLinearKernel,
         CutlassFP8ScaledMMLinearKernel,
         B12xTensorFP8ScaledMMLinearKernel,
+        # Prefer the validated weight-only fallback when native Windows
+        # CUTLASS FP8 kernels are unavailable. Explicit backends still filter
+        # this list in _filter_kernels_by_backend.
+        *([MarlinFP8ScaledMMLinearKernel] if sys.platform == "win32" else []),
         PerTensorTorchFP8ScaledMMLinearKernel,
         ChannelWiseTorchFP8ScaledMMLinearKernel,
-        MarlinFP8ScaledMMLinearKernel,
+        *([MarlinFP8ScaledMMLinearKernel] if sys.platform != "win32" else []),
         HummingFP8ScaledMMLinearKernel,
     ],
     PlatformEnum.ROCM: [

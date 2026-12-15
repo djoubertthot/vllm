@@ -21,6 +21,7 @@ use vllm_tracing::LogLevel;
 
 use crate::cli::{BenchCommand, Cli, Command, frontend_ipc_handshake_address};
 
+#[cfg(not(windows))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -66,22 +67,8 @@ fn shutdown_signal() -> CancellationToken {
     let shutdown = token.clone();
 
     tokio::spawn(async move {
-        let ctrl_c = async {
-            tokio::signal::ctrl_c().await.expect("failed to install Ctrl-C signal handler");
-        };
-
-        let sigterm = async {
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .expect("failed to install SIGTERM signal handler")
-                .recv()
-                .await;
-        };
-
-        tokio::select! {
-            _ = ctrl_c => info!("received shutdown signal (Ctrl-C), shutting down..."),
-            _ = sigterm => info!("received shutdown signal (SIGTERM), shutting down..."),
-        }
-
+        let signal = wait_for_shutdown_signal().await;
+        info!(%signal, "received shutdown signal, shutting down...");
         shutdown.cancel();
     });
 
@@ -92,12 +79,14 @@ fn shutdown_signal() -> CancellationToken {
 ///
 /// Not the hard limit: the managed engine and its workers inherit it, and
 /// Python runs them at this value unless the inherited soft limit is higher.
+#[cfg(unix)]
 const TARGET_NOFILE_SOFT_LIMIT: u64 = 65535;
 
 /// Raise the open-file soft limit (`RLIMIT_NOFILE`) to
 /// [`TARGET_NOFILE_SOFT_LIMIT`], within the hard limit, so high-concurrency
 /// serving does not hit `EMFILE` under a 1024 default. A higher soft limit is
 /// kept.
+#[cfg(unix)]
 fn raise_nofile_limit() {
     let prev_soft = match rlimit::Resource::NOFILE.get() {
         Ok((soft, _hard)) => soft,
@@ -119,6 +108,35 @@ fn raise_nofile_limit() {
             warn!(%error, soft_limit = prev_soft, "failed to raise open-file soft limit");
         }
     }
+}
+
+/// Windows has no RLIMIT_NOFILE to raise.
+#[cfg(windows)]
+fn raise_nofile_limit() {}
+
+#[cfg(unix)]
+async fn wait_for_shutdown_signal() -> &'static str {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c().await.expect("failed to install Ctrl-C signal handler");
+    };
+
+    let sigterm = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("failed to install SIGTERM signal handler")
+            .recv()
+            .await;
+    };
+
+    tokio::select! {
+        _ = ctrl_c => "Ctrl-C",
+        _ = sigterm => "SIGTERM",
+    }
+}
+
+#[cfg(windows)]
+async fn wait_for_shutdown_signal() -> &'static str {
+    tokio::signal::ctrl_c().await.expect("failed to install Ctrl-C signal handler");
+    "Ctrl-C"
 }
 
 fn main() -> ExitCode {
