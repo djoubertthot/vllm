@@ -179,6 +179,7 @@ vllm-shm-object-storage = { path = "src/shm-object-storage" }
 vllm-text = { path = "src/text" }
 vllm-tokenizer = { path = "src/tokenizer" }
 vllm-tracing = { path = "src/tracing" }
+windows-sys = "0.61.2"
 winnow = { version = "1.0.2", features = ["simd"] }
 xgrammar-structural-tag = "0.5.1"
 zeromq = { version = "0.7.0", default-features = false, features = [
