@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-//! Single-writer, multi-reader object storage in POSIX shared memory.
+//! Single-writer, multi-reader object storage in shared memory.
 //!
-//! The writer process owns a POSIX shm ring buffer; reader processes attach
-//! by name. Objects are serialized by the caller and stored as opaque bytes;
-//! handles are signed with an HMAC over `(key, address, monotonic_id)` keyed
-//! by a random secret at the start of the segment. Eviction is FIFO, driven
+//! The writer process owns a shm ring buffer (POSIX shm, or a named file
+//! mapping on Windows); reader processes attach by name. Objects are
+//! serialized by the caller and stored as opaque bytes; handles are signed
+//! with an HMAC over `(key, address, monotonic_id)` keyed by a random secret
+//! at the start of the segment. Eviction is FIFO, driven
 //! by a reader reference-count protocol: an object is reclaimable once its
 //! reader count reaches `writer handouts * n_readers`.
 //!
@@ -16,6 +17,7 @@
 mod error;
 mod object_storage;
 mod ring_buffer;
+mod segment;
 
 pub use error::{Error, Result};
 pub use object_storage::{PutFailure, SingleWriterShmObjectStorage};
