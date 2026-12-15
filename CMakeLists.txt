@@ -27,8 +27,8 @@ set_source_files_properties(
   csrc/attention/dcp_utils/dcp_direct_a2a_lse_reduce.cu
   csrc/gdn/fused_gdn_decode_kernel.cu
   csrc/quantization/fused_kernels/fused_silu_mul_block_quant.cu
-  csrc/topk.cu
-  csrc/cooperative_topk.cu
+  csrc/attention/dsa/topk/topk.cu
+  csrc/attention/dsa/topk/cooperative_topk.cu
   csrc/custom_all_gather_reduce_scatter.cu
   csrc/beam/allreduce_norm.cu
   csrc/moe/topk_softplus_sqrt.cu
