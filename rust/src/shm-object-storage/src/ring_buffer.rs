@@ -1,20 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-//! Writer side of the POSIX shared-memory ring buffer.
+//! Writer side of the shared-memory ring buffer.
 //!
 //! Rust port of `SingleWriterShmRingBuffer` (writer-only) from
 //! `vllm/distributed/device_communicators/shm_object_storage.py`.
 
 use std::collections::HashMap;
-use std::fs::File;
 use std::sync::atomic::{AtomicI32, Ordering};
 
-use memmap2::MmapMut;
-use rustix::fs::Mode;
-use rustix::shm;
-
 use crate::error::{Error, Result, bail_shm_storage_create};
+use crate::segment::ShmSegment;
 
 const ID_NBYTES: usize = 4;
 const SIZE_NBYTES: usize = 4;
@@ -50,11 +46,10 @@ pub struct NotEnoughSpace;
 /// only in this process: readers locate a chunk by the address in its handle
 /// and check its `monotonic_id` to detect reuse after wraparound.
 pub struct SingleWriterShmRingBuffer {
+    data_buffer_size: usize,
     /// Unlinks the segment's name when the writer drops, unless
     /// [`Self::unlink_name`] already did.
-    unlink_guard: Option<ShmUnlinkGuard>,
-    data_buffer_size: usize,
-    map: MmapMut,
+    map: ShmSegment,
     /// monotonic_id -> start address.
     metadata: HashMap<u32, usize>,
     monotonic_id_end: u32,
@@ -64,48 +59,22 @@ pub struct SingleWriterShmRingBuffer {
 }
 
 impl SingleWriterShmRingBuffer {
-    /// Create a new POSIX shared memory segment named `name` (without the
-    /// leading slash), failing if the name is taken.
+    /// Create a new shared memory segment named `name` (without the leading
+    /// slash), failing if the name is taken.
     ///
     /// Like Python's `shared_memory.SharedMemory(name, create=True)`, this
-    /// uses `shm_open`, so Python readers attach by the same name.
+    /// uses `shm_open` (a named file mapping on Windows), so Python readers
+    /// attach by the same name.
     pub fn create(data_buffer_size: usize, name: &str) -> Result<Self> {
         if data_buffer_size == 0 {
             bail_shm_storage_create!(name = name, "buffer size must be positive");
         }
-        let shm_name = format!("/{name}");
-
-        // Fail without unlinking when the name is taken: the existing segment
-        // belongs to another writer.
-        let fd = match shm::open(
-            &shm_name,
-            shm::OFlags::CREATE | shm::OFlags::EXCL | shm::OFlags::RDWR,
-            Mode::RUSR | Mode::WUSR,
-        ) {
-            Ok(fd) => fd,
-            Err(error) => {
-                bail_shm_storage_create!(name = name, "{}", std::io::Error::from(error))
-            }
-        };
-        // From here on, the segment is ours: unlink it on failure or drop.
-        let unlink_guard = ShmUnlinkGuard(shm_name);
-
-        let file = File::from(fd);
-        let map = match file
-            .set_len((data_buffer_size + DATA_OFFSET) as u64)
-            // SAFETY: other processes only modify the 4-byte reader counts of
-            // chunks whose handles were handed out. The writer reads those only
-            // atomically through raw pointers (see `reader_count`), never
-            // through slices, and every other byte is written only by this
-            // process.
-            .and_then(|()| unsafe { MmapMut::map_mut(&file) })
-        {
+        let map = match ShmSegment::create(name, data_buffer_size + DATA_OFFSET) {
             Ok(map) => map,
             Err(error) => bail_shm_storage_create!(name = name, "{error}"),
         };
 
         let mut buffer = Self {
-            unlink_guard: Some(unlink_guard),
             data_buffer_size,
             map,
             metadata: HashMap::new(),
@@ -123,9 +92,10 @@ impl SingleWriterShmRingBuffer {
     ///
     /// Call once every reader has opened the segment. From then on a crash of
     /// any process cannot leak it: the kernel frees the memory when the last
-    /// mapping goes away. No process can open the segment by name afterwards.
+    /// mapping goes away. No process can open the segment by name afterwards
+    /// (on Windows, once no reader holds a handle to it either).
     pub fn unlink_name(&mut self) {
-        self.unlink_guard.take();
+        self.map.unlink_name();
     }
 
     /// Write the random handle-signing secret at the start of the segment.
@@ -342,16 +312,6 @@ impl SingleWriterShmRingBuffer {
     }
 }
 
-/// Unlinks the POSIX shm object it names on drop. Existing mappings stay
-/// valid; the memory is released once the last process unmaps it.
-struct ShmUnlinkGuard(String);
-
-impl Drop for ShmUnlinkGuard {
-    fn drop(&mut self) {
-        let _ = shm::unlink(&self.0);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -380,7 +340,7 @@ mod tests {
         };
         assert!(error.to_string().contains("File exists"), "{error}");
         assert!(
-            std::path::Path::new(&format!("/dev/shm/{name}")).exists(),
+            ShmSegment::name_exists(&name),
             "a failed create must not unlink the existing segment"
         );
     }
@@ -389,40 +349,35 @@ mod tests {
     fn create_failure_after_open_unlinks_the_new_segment() {
         let name = unique_name();
         // The segment size does not fit `off_t`, so resizing fails after the
-        // segment was created.
+        // segment was created. On Windows, creating the mapping fails already.
         let result = SingleWriterShmRingBuffer::create(usize::MAX / 2, &name);
         assert!(result.is_err());
-        assert!(!std::path::Path::new(&format!("/dev/shm/{name}")).exists());
+        assert!(!ShmSegment::name_exists(&name));
     }
 
     #[test]
     fn drop_unlinks_the_segment() {
         let name = unique_name();
         let buffer = SingleWriterShmRingBuffer::create(1024, &name).unwrap();
-        let path = format!("/dev/shm/{name}");
-        assert!(std::path::Path::new(&path).exists());
+        assert!(ShmSegment::name_exists(&name));
         drop(buffer);
-        assert!(!std::path::Path::new(&path).exists());
-    }
-
-    fn shm_name_exists(name: &str) -> bool {
-        shm::open(format!("/{name}"), shm::OFlags::RDONLY, Mode::empty()).is_ok()
+        assert!(!ShmSegment::name_exists(&name));
     }
 
     #[test]
     fn unlink_name_removes_the_name_and_keeps_the_mapping() {
         let name = unique_name();
         let mut buffer = SingleWriterShmRingBuffer::create(1024, &name).unwrap();
-        assert!(shm_name_exists(&name));
+        assert!(ShmSegment::name_exists(&name));
 
         buffer.unlink_name();
-        assert!(!shm_name_exists(&name));
+        assert!(!ShmSegment::name_exists(&name));
         let (address, id) = buffer.allocate_buf(16).unwrap();
         assert_eq!(buffer.chunk_header(address).0, id);
 
         buffer.unlink_name();
         drop(buffer);
-        assert!(!shm_name_exists(&name));
+        assert!(!ShmSegment::name_exists(&name));
     }
 
     #[test]
