@@ -6,6 +6,7 @@ and their selectors. Import kernels from here rather than from the scheme
 subpackages; add new kernels and selectors here too.
 """
 
+import sys
 from collections.abc import Callable
 from typing import Any, TypeVar
 
@@ -499,9 +500,13 @@ _POSSIBLE_FP8_KERNELS: dict[PlatformEnum, list[type[Fp8LinearKernel]]] = {
         FlashInferFp8LinearKernel,
         CutlassFp8LinearKernel,
         B12xTensorFp8LinearKernel,
+        # Prefer the validated weight-only fallback when native Windows
+        # CUTLASS FP8 kernels are unavailable. Explicit backends still filter
+        # this list in _filter_kernels_by_backend.
+        *([MarlinFp8LinearKernel] if sys.platform == "win32" else []),
         PerTensorTorchFp8LinearKernel,
         ChannelWiseTorchFp8LinearKernel,
-        MarlinFp8LinearKernel,
+        *([MarlinFp8LinearKernel] if sys.platform != "win32" else []),
         HummingFp8LinearKernel,
     ],
     PlatformEnum.ROCM: [

@@ -12,6 +12,7 @@ import atexit
 import ctypes
 import gc
 import mmap
+import sys
 from collections.abc import Collection, Generator
 from contextlib import contextmanager
 from typing import Any
@@ -42,6 +43,10 @@ logger = init_logger(__name__)
 cumem_available = False
 libcudart: Any = None
 try:
+    if sys.platform == "win32":
+        # The sleep-mode allocator finds its extension through /proc/self/maps
+        # and is not supported by the native Windows port.
+        raise ModuleNotFoundError("cumem allocator is not supported on Windows")
     from vllm.cumem_allocator import (
         init_module,
         python_create_and_map,

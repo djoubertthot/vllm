@@ -4,7 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::TryFrom;
 use std::io::Cursor;
+#[cfg(unix)]
 use std::os::fd::IntoRawFd;
+#[cfg(unix)]
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::process::Command;
@@ -343,6 +345,7 @@ fn handshake_test_config(
     }
 }
 
+#[cfg(unix)]
 fn bootstrapped_test_config(
     input_address: String,
     output_address: String,
@@ -375,6 +378,7 @@ fn bootstrapped_test_config(
     }
 }
 
+#[cfg(unix)]
 fn bootstrapped_test_config_with_start_index(
     input_address: String,
     output_address: String,
@@ -4698,6 +4702,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bootstrapped_connects_after_single_engine_registration() {
     init_tracing();
@@ -4734,6 +4739,7 @@ async fn bootstrapped_connects_after_single_engine_registration() {
     client.shutdown().await.unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bootstrapped_connects_with_contiguous_engine_ids() {
     init_tracing();
@@ -4776,6 +4782,7 @@ async fn bootstrapped_connects_with_contiguous_engine_ids() {
     client.shutdown().await.unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bootstrapped_connects_with_nonzero_engine_start_index() {
     init_tracing();
@@ -4813,6 +4820,7 @@ async fn bootstrapped_connects_with_nonzero_engine_start_index() {
     client.shutdown().await.unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bootstrapped_rejects_unexpected_engine_id_for_start_index() {
     init_tracing();
@@ -4860,6 +4868,7 @@ async fn bootstrapped_rejects_unexpected_engine_id_for_start_index() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bootstrapped_connect_times_out_without_registration() {
     init_tracing();
@@ -4881,6 +4890,7 @@ async fn bootstrapped_connect_times_out_without_registration() {
     assert!(matches!(error, Error::InputRegistrationTimeout { .. }));
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bootstrapped_external_coordinator_connects_and_subscribes() {
     init_tracing();
@@ -4926,6 +4936,7 @@ async fn bootstrapped_external_coordinator_connects_and_subscribes() {
     client.shutdown().await.unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bootstrapped_external_coordinator_updates_wave_ignores_counts_and_sends_no_wakeup() {
     init_tracing();

@@ -5,6 +5,7 @@ pinned tensors when there is no region."""
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -159,6 +160,7 @@ class LocalCPUEndpoint(CPUEndpoint):
         start(); prefault_shard is then the share this worker pre-faults first,
         and pin_pace paces its pinning (see pin_mmap_region)."""
         self._mmap_region = mmap_region
+        self._uses_shared_mmap = mmap_region is not None
         self._blocks_per_chunk = blocks_per_chunk
         self._layer_refs = kv_caches.group_data_refs
         self._pin_memory = PIN_MEMORY
@@ -252,9 +254,17 @@ class LocalCPUEndpoint(CPUEndpoint):
         return self._layer_refs
 
     def create_engine(self, device_to_cpu: bool) -> CopyEngine:
+        # Windows port: device kernels dereference host pointers directly, and a
+        # pointer into cudaHostRegister'd file-backed mmap memory is not
+        # guaranteed to be a valid device address there, although
+        # cudaMemcpyAsync accepts it. Report such memory as unpinned so restores
+        # take the native DMA path.
+        host_memory_is_pinned = self._host_memory_is_pinned and not (
+            os.name == "nt" and self._uses_shared_mmap
+        )
         return self._runtime.create_copy_engine(
             device_to_cpu=device_to_cpu,
-            host_memory_is_pinned=self._host_memory_is_pinned,
+            host_memory_is_pinned=host_memory_is_pinned,
             page_sizes=self._page_sizes,
         )
 

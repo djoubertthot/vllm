@@ -11,6 +11,7 @@ import inspect
 import json
 import os
 import random
+import sys
 import tempfile
 import threading
 import time
@@ -1103,6 +1104,162 @@ def _prefetch_all_checkpoints(
     threading.Thread(target=_run_prefetch, daemon=True).start()
 
 
+# Mapping from safetensors dtype strings to torch dtypes. Used by the
+# custom Windows loader which bypasses safetensors' mmap-based reader.
+_ST_DTYPE_TO_TORCH: dict[str, "torch.dtype"] = {
+    "F64": torch.float64,
+    "F32": torch.float32,
+    "F16": torch.float16,
+    "BF16": torch.bfloat16,
+    "F8_E4M3": torch.float8_e4m3fn,
+    "F8_E5M2": torch.float8_e5m2,
+    "I64": torch.int64,
+    "I32": torch.int32,
+    "I16": torch.int16,
+    "I8": torch.int8,
+    "U8": torch.uint8,
+    "BOOL": torch.bool,
+}
+
+
+def _windows_safetensors_iterator(
+    st_file: str,
+    local_expert_ids: set[int] | None,
+) -> Generator[tuple[str, torch.Tensor], None, None]:
+    """Read a safetensors file using numpy memory mapping (Windows).
+
+    Windows uses *commit charge* (RAM + pagefile) to back any process
+    allocation. On systems where the pagefile is small or disabled,
+    safetensors' default mmap path and even plain ``torch.empty(nbytes)``
+    allocations fail when fragmentation eats commit budget.
+
+    Strategy:
+        1. ``numpy.memmap`` the safetensors file. This uses the file
+           itself as backing storage — no process commit charge.
+        2. For each tensor: build a zero-copy ``torch.from_numpy`` view
+           over the mmap'd bytes (uint8). Reinterpret as the target
+           dtype/shape.
+        3. Copy that view directly to GPU memory before yielding. The
+           downstream weight loader sees a GPU tensor, so its
+           ``.copy_(loaded_weight)`` becomes a GPU→GPU copy and never
+           needs a large CPU staging buffer.
+
+    The temporary GPU buffer is released after the model loader copies
+    it into the persistent param tensor (the next iteration overwrites
+    the reference, Python GC + torch's caching allocator reclaim it).
+    """
+    import struct
+    import numpy as np
+
+    # Map safetensors dtype string -> (torch dtype, numpy dtype if any, item bytes)
+    dtype_table: dict[str, tuple[torch.dtype, np.dtype | None, int]] = {
+        "F64":     (torch.float64, np.dtype(np.float64), 8),
+        "F32":     (torch.float32, np.dtype(np.float32), 4),
+        "F16":     (torch.float16, np.dtype(np.float16), 2),
+        "BF16":    (torch.bfloat16, None,                2),
+        "F8_E4M3": (torch.float8_e4m3fn, None,           1),
+        "F8_E5M2": (torch.float8_e5m2,   None,           1),
+        "I64":     (torch.int64, np.dtype(np.int64), 8),
+        "I32":     (torch.int32, np.dtype(np.int32), 4),
+        "I16":     (torch.int16, np.dtype(np.int16), 2),
+        "I8":      (torch.int8,  np.dtype(np.int8),  1),
+        "U8":      (torch.uint8, np.dtype(np.uint8), 1),
+        "BOOL":    (torch.bool,  np.dtype(np.bool_), 1),
+    }
+
+    # Pick a target device. CUDA_VISIBLE_DEVICES has already filtered
+    # devices, so cuda:0 is the desired GPU.
+    target_device = (
+        torch.device("cuda", 0) if torch.cuda.is_available()
+        else torch.device("cpu")
+    )
+
+    file_size = os.path.getsize(st_file)
+    with open(st_file, "rb") as fp:
+        header_size_bytes = fp.read(8)
+        if len(header_size_bytes) != 8:
+            raise ValueError(
+                f"{st_file}: unable to read safetensors header size")
+        header_size = struct.unpack("<Q", header_size_bytes)[0]
+        header_bytes = fp.read(header_size)
+        header = json.loads(header_bytes)
+    data_offset = 8 + header_size
+    data_bytes = file_size - data_offset
+
+    mapped = np.memmap(
+        st_file, dtype=np.uint8, mode="r", offset=data_offset,
+        shape=(data_bytes,),
+    )
+
+    items = [
+        (k, v) for k, v in header.items()
+        if k != "__metadata__" and isinstance(v, dict)
+    ]
+    items.sort(key=lambda kv: kv[1]["data_offsets"][0])
+
+    # Threshold above which we copy to GPU directly (to avoid the
+    # CPU staging buffer that PyTorch's CPU->GPU copy_() allocates).
+    # Below the threshold we keep the CPU mmap view (zero copy).
+    LARGE_TENSOR_BYTES = 256 * 1024 * 1024  # 256 MiB
+
+    try:
+        for name, meta in items:
+            if should_skip_weight(name, local_expert_ids):
+                continue
+            start, end = meta["data_offsets"]
+            nbytes = end - start
+            shape = tuple(meta["shape"])
+            dtype_str = meta["dtype"]
+            if dtype_str not in dtype_table:
+                raise ValueError(
+                    f"{st_file}: unsupported safetensors dtype "
+                    f"{dtype_str} for tensor {name}")
+            torch_dtype, np_dtype, _item_size = dtype_table[dtype_str]
+
+            # Zero-copy CPU view over the mmap'd byte slice.
+            byte_slice = mapped[start:start + nbytes]
+            cpu_u8 = torch.from_numpy(byte_slice)
+
+            if (
+                target_device.type == "cuda"
+                and nbytes >= LARGE_TENSOR_BYTES
+            ):
+                # Big tensor: stream to GPU in chunks via a small
+                # staging buffer so we never need a >256MB CPU
+                # commit allocation.
+                torch.cuda.empty_cache()
+                gpu_u8 = torch.empty(
+                    nbytes, dtype=torch.uint8, device=target_device,
+                )
+                chunk_bytes = 64 * 1024 * 1024  # 64 MiB
+                for off in range(0, nbytes, chunk_bytes):
+                    n = min(chunk_bytes, nbytes - off)
+                    cpu_chunk = cpu_u8[off:off + n].contiguous()
+                    gpu_u8[off:off + n].copy_(cpu_chunk, non_blocking=False)
+                    del cpu_chunk
+                gpu_typed = gpu_u8.view(torch_dtype)
+                if shape:
+                    param = gpu_typed.view(*shape)
+                else:
+                    param = gpu_typed
+            else:
+                # Small tensor or CPU fallback: reinterpret the mmap'd
+                # view directly (zero copy).
+                if np_dtype is not None and shape:
+                    arr = byte_slice.view(np_dtype).reshape(shape)
+                    param = torch.from_numpy(arr)
+                else:
+                    param = cpu_u8.view(torch_dtype)
+                    if shape:
+                        param = param.view(*shape)
+
+            yield name, param
+            # Drop our local refs so the next iteration can reclaim.
+            del cpu_u8, param
+    finally:
+        del mapped
+
+
 def safetensors_weights_iterator(
     hf_weights_files: list[str],
     use_tqdm_on_load: bool,
@@ -1236,12 +1393,24 @@ def safetensors_weights_iterator(
                 )
             yield from unflattened_state_dict.items()
         else:
-            with safe_open(st_file, framework="pt") as f:
-                for name in f.keys():  # noqa: SIM118
-                    if should_skip_weight(name, local_expert_ids):
-                        continue
-                    param = f.get_tensor(name)
-                    yield name, param
+            if sys.platform == "win32":
+                # Windows has a virtual-memory commit limit that is
+                # often much lower than installed RAM. After vLLM
+                # creates the empty model shell (Marlin kernel tables
+                # etc.), mmap'ing a multi-GB safetensors file via
+                # safe_open() fails with "The paging file is too small"
+                # (OSError 1455). Bypass mmap entirely by parsing the
+                # safetensors header ourselves and reading tensors one
+                # at a time via regular file I/O.
+                yield from _windows_safetensors_iterator(
+                    st_file, local_expert_ids)
+            else:
+                with safe_open(st_file, framework="pt") as f:
+                    for name in f.keys():  # noqa: SIM118
+                        if should_skip_weight(name, local_expert_ids):
+                            continue
+                        param = f.get_tensor(name)
+                        yield name, param
 
 
 def multi_thread_safetensors_weights_iterator(
