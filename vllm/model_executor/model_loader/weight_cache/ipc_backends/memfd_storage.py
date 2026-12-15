@@ -5,9 +5,9 @@
 from __future__ import annotations
 
 import ctypes
-import fcntl
 import mmap
 import os
+import sys
 import weakref
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -23,6 +23,11 @@ from vllm.model_executor.model_loader.weight_cache.ipc_backends.serial_utils imp
     SharedFileDescriptor,
 )
 from vllm.v1.kv_offload.cpu.host_register import host_register, host_unregister
+
+if sys.platform != "win32":
+    # memfd sharing is Linux-only; the module is still imported on Windows
+    # through model_loader -> weight_cache.ipc_loader.
+    import fcntl
 
 
 def _unregister(mapping: mmap.mmap) -> None:
