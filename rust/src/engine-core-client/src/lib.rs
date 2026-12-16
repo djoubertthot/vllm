@@ -4,6 +4,8 @@
 mod client;
 mod coordinator;
 mod error;
+#[cfg(windows)]
+pub mod inherited_socket;
 mod metrics;
 pub mod mock_engine;
 mod prompt_block_hasher;

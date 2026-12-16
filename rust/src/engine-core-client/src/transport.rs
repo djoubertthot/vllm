@@ -515,15 +515,14 @@ fn adopt_listener(fd: RawFd) -> Result<zeromq::Listener> {
     })
 }
 
-/// Python's `Popen(pass_fds=...)` handoff does not exist on Windows, so the
-/// bootstrapped frontend path cannot receive inherited ZMQ listeners there.
-#[cfg(not(unix))]
+/// On Windows Python passes inheritable TCP socket handles (there is no
+/// AF_UNIX listener there).
+#[cfg(windows)]
 fn adopt_listener(fd: RawFd) -> Result<zeromq::Listener> {
-    Err(Error::InvalidClientConfig {
-        message: format!(
-            "inherited ZMQ listener fd {fd} is not supported by the Rust frontend on Windows"
-        ),
-    })
+    // SAFETY: as above, one call per inherited handle transfers its ownership.
+    let socket = unsafe { crate::inherited_socket::adopt(fd)? };
+    let listener: std::net::TcpListener = socket.into();
+    Ok(listener.into())
 }
 
 /// Bind new input and output sockets.

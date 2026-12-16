@@ -367,15 +367,15 @@ class RustFrontendProcessManager:
         grpc_sock: Any | None = None,
         model_config: "ModelConfig | None" = None,
     ):
-        import os
         import subprocess
 
         listen_fd = sock.fileno()
         input_fd = input_listener.socket.fileno()
         output_fd = output_listener.socket.fileno()
         inherited_fds = [listen_fd, input_fd, output_fd]
-        for fd in inherited_fds:
-            os.set_inheritable(fd, True)
+        # socket.set_inheritable also covers Windows socket handles.
+        for inherited in (sock, input_listener.socket, output_listener.socket):
+            inherited.set_inheritable(True)
 
         cmd = [
             binary_path,
@@ -395,7 +395,7 @@ class RustFrontendProcessManager:
         ]
         if grpc_sock is not None:
             grpc_fd = grpc_sock.fileno()
-            os.set_inheritable(grpc_fd, True)
+            grpc_sock.set_inheritable(True)
             cmd.extend(["--grpc-listen-fd", str(grpc_fd)])
             inherited_fds.append(grpc_fd)
         if stats_update_address is not None:
@@ -483,7 +483,13 @@ class RustFrontendProcessManager:
         logger.info("Launching Rust frontend: %s", " ".join(cmd[:-1] + [redacted_json]))
         self._listeners = [input_listener, output_listener]
         try:
-            self._proc = subprocess.Popen(cmd, pass_fds=inherited_fds)
+            # Windows has no pass_fds: the child inherits the inheritable handles.
+            fd_handoff = (
+                {"close_fds": False}
+                if sys.platform == "win32"
+                else {"pass_fds": inherited_fds}
+            )
+            self._proc = subprocess.Popen(cmd, **fd_handoff)
         except BaseException:
             for listener in self._listeners:
                 listener.cleanup()
