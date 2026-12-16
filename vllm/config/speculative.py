@@ -63,6 +63,18 @@ _ROPE_HF_OVERRIDE_KEYS = frozenset(
         "partial_rotary_factor",
     }
 )
+# Structural keys the draft MUST take from the target: the MTP draft is handed
+# the TARGET's `topk_indices_buffer` by `load_eagle_model`, so a draft whose
+# `indexer_budget` still comes from the checkpoint allocates `block_topk` for a
+# buffer of a different width and the first draft forward dies with
+# "QSA selection output has an invalid shape".
+_SHARED_STRUCTURAL_HF_OVERRIDE_KEYS = frozenset(
+    {
+        "indexer_budget",
+        "indexer_compress_ratio",
+    }
+)
+_DRAFT_HF_OVERRIDE_KEYS = _ROPE_HF_OVERRIDE_KEYS | _SHARED_STRUCTURAL_HF_OVERRIDE_KEYS
 # Nested HF configs that commonly wrap those rope fields (VL / hybrid).
 _NESTED_HF_CONFIG_KEYS = frozenset(
     {
@@ -1360,10 +1372,10 @@ class SpeculativeConfig:
     def _select_draft_hf_overrides(
         overrides: Mapping[str, Any],
     ) -> dict[str, Any]:
-        """Keep rope-relevant keys, including those nested under VL wrappers."""
+        """Keep the keys the draft must share, including those nested under VL wrappers."""
         selected: dict[str, Any] = {}
         for key, value in overrides.items():
-            if key in _ROPE_HF_OVERRIDE_KEYS:
+            if key in _DRAFT_HF_OVERRIDE_KEYS:
                 selected[key] = copy.deepcopy(value)
             elif key in _NESTED_HF_CONFIG_KEYS and isinstance(value, Mapping):
                 nested = SpeculativeConfig._select_draft_hf_overrides(value)
@@ -1412,7 +1424,9 @@ class SpeculativeConfig:
         `text_config`) must reach the draft or a YaRN-style target override
         leaves the draft on native rope (#58080). `max_position_embeddings`
         stays target-only so the draft max-model-len clamp keeps holding
-        (#63909).
+        (#63909). Keys that size a buffer SHARED between target and draft
+        (`indexer_budget`, `indexer_compress_ratio`) must reach the draft too,
+        or the shapes disagree at the first draft forward.
 
         The composed override must stay picklable: the draft `ModelConfig`
         is sent to spawned engine-core processes, so a local closure would
