@@ -134,12 +134,15 @@ impl Listener {
         }
     }
 
+    /// On Windows Python passes an inheritable TCP socket handle.
     #[cfg(windows)]
-    fn from_inherited_fd(_fd: i32) -> Result<Self> {
-        Err(Error::new(
-            ErrorKind::Unsupported,
-            "inherited listener file descriptors are not supported by the Rust frontend on Windows",
-        ))
+    fn from_inherited_fd(fd: i32) -> Result<Self> {
+        // SAFETY: as on Unix, the handle is used once to create a single listener.
+        let socket = unsafe { vllm_engine_core_client::inherited_socket::adopt(fd)? };
+        // winsock2.h SOMAXCONN: let the provider pick the largest backlog.
+        socket.listen(0x7fff_ffff)?;
+        socket.set_nonblocking(true)?;
+        Ok(Self::Tcp(TcpListener::from_std(socket.into())?))
     }
 
     fn local_addr(&self) -> Result<ListenerAddr> {

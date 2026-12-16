@@ -562,15 +562,15 @@ pub(crate) async fn within_ready_timeout<T>(
     timeout(ready_timeout, future).await.map_err(|_| on_timeout(ready_timeout))
 }
 
-/// Python's `Popen(pass_fds=...)` handoff does not exist on Windows, so the
-/// bootstrapped frontend path cannot receive inherited ZMQ listeners there.
-#[cfg(not(unix))]
+/// On Windows Python passes inheritable TCP socket handles (there is no
+/// AF_UNIX listener there).
+#[cfg(windows)]
 fn adopt_listener(role: &str, fd: RawFd) -> Result<zeromq::Listener> {
-    Err(Error::InvalidClientConfig {
-        message: format!(
-            "inherited {role} ZMQ listener fd {fd} is not supported by the Rust frontend on Windows"
-        ),
-    })
+    // SAFETY: as above, one call per inherited handle transfers its ownership.
+    let socket = unsafe { crate::inherited_socket::adopt(fd) }
+        .into_io_with(|| format!("failed to adopt inherited {role} listener handle {fd}"))?;
+    let listener: std::net::TcpListener = socket.into();
+    Ok(listener.into())
 }
 
 /// Bind new input and output sockets.
@@ -944,11 +944,21 @@ mod tests {
         output_task.await.unwrap();
     }
 
-    #[cfg(not(unix))]
-    #[test]
-    fn inherited_listener_is_rejected_on_windows() {
-        let error = adopt_listener("input", 3).expect_err("inherited fds are unsupported");
-        assert!(error.to_string().contains("not supported"), "{error}");
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn inherited_tcp_listener_is_adopted_without_rebinding_on_windows() {
+        use std::os::windows::io::IntoRawSocket;
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind listener");
+        let expected = listener.local_addr().expect("listener address");
+        let handle = i32::try_from(listener.into_raw_socket()).expect("handle fits in i32");
+        let mut router = RouterSocket::new();
+
+        let endpoint =
+            router.bind_inherited("input", handle).await.expect("bind inherited listener");
+
+        assert_eq!(endpoint.to_string(), format!("tcp://{expected}"));
+        assert!(router.close().await.is_empty());
     }
 
     #[tokio::test]
