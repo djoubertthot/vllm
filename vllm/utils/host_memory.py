@@ -6,6 +6,7 @@ import ctypes
 import functools
 import math
 import mmap
+import sys
 from typing import TYPE_CHECKING
 
 import torch
@@ -35,6 +36,16 @@ def exclude_from_core_dump(mmap_obj: mmap.mmap) -> None:
         logger.warning(
             "MADV_DONTDUMP failed; core dumps will include the CPU KV cache: %s", e
         )
+
+
+def private_anonymous_mmap(num_bytes: int) -> mmap.mmap:
+    """Map num_bytes of zeroed anonymous memory that fork() children do not copy."""
+    if sys.platform == "win32":
+        # Pagefile-backed; there is no fork() to keep it out of.
+        return mmap.mmap(-1, num_bytes)
+    mapping = mmap.mmap(-1, num_bytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    mapping.madvise(mmap.MADV_DONTFORK)
+    return mapping
 
 
 @functools.cache
