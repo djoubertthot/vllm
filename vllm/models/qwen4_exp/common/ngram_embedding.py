@@ -61,6 +61,7 @@ from vllm.model_executor.utils import is_weights_pre_processed, set_weight_attrs
 from vllm.models.deepseek_v41.common.engram import DPSharedEngramStorage
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.utils.host_memory import private_anonymous_mmap
 from vllm.utils.platform_utils import is_uva_available
 
 from .ple import PLEVocabParallelEmbedding
@@ -726,9 +727,7 @@ def _registered_host_table(
         return None
     try:
         cudart = CudaRTLibrary()
-        mapping = mmap.mmap(-1, num_bytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
-        # A fork must not copy-on-write the pinned pages into the child.
-        mapping.madvise(mmap.MADV_DONTFORK)
+        mapping = private_anonymous_mmap(num_bytes)
     except (AssertionError, AttributeError, OSError) as exc:
         logger.warning_once("PLE table mapping failed (%s); using pin_memory.", exc)
         return None
