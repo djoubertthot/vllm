@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Qwen4Exp n-gram embeddings with device, host, disk and peer storage."""
 
-import mmap
 import os
+import time
 from collections.abc import Iterable
 
 import torch
@@ -24,6 +24,13 @@ from vllm.models.common.ops.sequence_parallel import sp_reduce_scatter, sp_shard
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import round_up
 from vllm.utils.platform_utils import is_uva_available
+from vllm.utils.shard_io import (
+    PAGE_SIZE,
+    ShardReader,
+    mapped_file_of,
+    open_shard,
+    verify_offset,
+)
 
 from ..common.ngram_embedding import (
     Qwen4ExpPLEDeviceEmbedding,
@@ -58,18 +65,6 @@ __all__ = [
 ]
 
 
-def _maps_entry(ptr: int) -> tuple[str, int]:
-    """Return the path and file offset of `ptr` from `/proc/self/maps`."""
-    with open("/proc/self/maps") as maps:
-        for line in maps:
-            fields = line.split(maxsplit=5)
-            low, high = (int(bound, 16) for bound in fields[0].split("-"))
-            if low <= ptr < high:
-                path = fields[5].rstrip("\n") if len(fields) > 5 else ""
-                return path, ptr - low + int(fields[2], 16)
-    return "", 0
-
-
 class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
     """PLE rows read on the host from the checkpoint shard files.
 
@@ -83,11 +78,15 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
             name: torch.empty_like(host).view(torch.uint8).flatten(0, 1)
             for name, (_, host) in self._planes.items()
         }
-        self._dummy = get_current_vllm_config().load_config.load_format == "dummy"
+        vllm_config = get_current_vllm_config()
+        self._dummy = vllm_config.load_config.load_format == "dummy"
+        warm = getattr(vllm_config.engram_config, "disk_offload_warm", None)
+        self._warm = os.name == "nt" if warm is None else warm
         self._shards: dict[str, dict[int, torch.Tensor]] = {n: {} for n in self._planes}
         self._shard_size = 0
         self._bound = False
-        self._fds: dict[str, int] = {}
+        self._readers: list[ShardReader] = []
+        self._handles: dict[str, int] = {}
         self._sources: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
 
     def allocate_embedding_weight(
@@ -121,35 +120,59 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
         self._shard_size = shard_size
 
     def bind_file_shards(self) -> None:
-        """Record each shard's file and offset and release the loader's views."""
+        """Record each shard's file and offset and release the loader's views.
+
+        With disk_offload_warm, then read every shard once in file order.
+        """
         if self._bound or self._dummy:
             self._bound = True
             return
+        # Byte runs of every shard, per reader, for warming the page cache.
+        runs: dict[int, list[tuple[int, int]]] = {}
         for name, shards in self._shards.items():
             rows = sum(shard.shape[0] for shard in shards.values())
             if rows != self.org_vocab_size:
                 raise ValueError(
                     f"PLE {name} shards cover {rows} of {self.org_vocab_size} rows"
                 )
-            fds, bases = torch.zeros(2, len(shards)).long()
+            handles, bases = torch.zeros(2, len(shards)).long()
             for index, shard in shards.items():
                 # The loader hands over mmap views, so find their files here.
-                path, offset = _maps_entry(shard.data_ptr())
+                path, offset = mapped_file_of(shard.data_ptr())
                 if not path or not os.path.isfile(path):
                     raise ValueError(
                         f"PLE embedding shard {index} {name} is not a "
                         f"file-backed view ({path or 'anonymous'})"
                     )
-                if path not in self._fds:
-                    self._fds[path] = os.open(path, os.O_RDONLY)
-                fds[index], bases[index] = self._fds[path], offset
-            self._sources[name] = (fds, bases)
+                # The offset is derived from the view's base address, so check
+                # it against the file's own header: a view that does not start
+                # at file offset 0 would otherwise serve wrong rows in silence.
+                verify_offset(path, offset, shard.numel())
+                if path not in self._handles:
+                    self._handles[path] = len(self._readers)
+                    self._readers.append(open_shard(path))
+                handles[index], bases[index] = self._handles[path], offset
+                runs.setdefault(self._handles[path], []).append(
+                    (offset, shard.numel())
+                )
+            self._sources[name] = (handles, bases)
         self._shards.clear()
+        if self._warm:
+            start = time.perf_counter()
+            nbytes = sum(self._readers[h].warm(r) for h, r in runs.items())
+            seconds = time.perf_counter() - start
+            logger.info(
+                "PLE disk offload: read %.2f GiB of checkpoint rows in %.1f s "
+                "(%.0f MiB/s) to warm the page cache",
+                nbytes / 2**30,
+                seconds,
+                nbytes / 2**20 / max(seconds, 1e-9),
+            )
         self._bound = True
 
     def _gather_host_rows(self, ids: torch.Tensor) -> None:
         num_tokens = ids.shape[0]
-        if not self._fds:
+        if not self._readers:
             for _, host in self._planes.values():
                 host[:num_tokens].view(torch.uint8).zero_()
             return
@@ -172,26 +195,32 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
         rows: torch.Tensor,
     ) -> None:
         """Read one plane's rows for sorted distinct ids into `rows`."""
-        fds, bases = self._sources[name]
-        page, row_bytes = mmap.PAGESIZE, rows.shape[1]
+        handles, bases = self._sources[name]
+        page, row_bytes = PAGE_SIZE, rows.shape[1]
         start = bases[shard] + local * row_bytes
         first, last = start // page, (start + row_bytes - 1) // page
         run = torch.ones_like(first, dtype=torch.bool)
         run[1:] = (first[1:] > last[:-1] + 1) | (shard[1:] != shard[:-1])
-        # Queue every page run before the serial reads.
-        for fd, lo, hi in zip(
-            fds[shard[run]].tolist(),
-            first[run].tolist(),
-            last[run.roll(-1)].tolist(),
-        ):
-            os.posix_fadvise(
-                fd, lo * page, (hi - lo + 1) * page, os.POSIX_FADV_WILLNEED
+        # Queue every page run before the serial reads. A run never spans two
+        # shards, so it never spans two files; group the runs by file and hand
+        # each file all of its runs at once, since this access pattern is close
+        # to one row per page and one call per run would dominate the read.
+        run_handles = handles[shard[run]]
+        run_first, run_last = first[run], last[run.roll(-1)]
+        offsets = run_first * page
+        lengths = (run_last - run_first + 1) * page
+        for handle in run_handles.unique().tolist():
+            selected = run_handles == handle
+            self._readers[handle].willneed_runs(
+                torch.stack((offsets[selected], lengths[selected]), dim=1).numpy()
             )
-        for row, fd, offset in zip(rows.numpy(), fds[shard].tolist(), start.tolist()):
-            if os.preadv(fd, [row], offset) != row_bytes:
+        for row, handle, offset in zip(
+            rows.numpy(), handles[shard].tolist(), start.tolist()
+        ):
+            reader = self._readers[handle]
+            if reader.pread_into(row, offset) != row_bytes:
                 raise ValueError(
-                    f"PLE shard file {os.readlink(f'/proc/self/fd/{fd}')} is "
-                    f"truncated at offset {offset}"
+                    f"PLE shard file {reader.path} is truncated at offset {offset}"
                 )
 
 
