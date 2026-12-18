@@ -53,6 +53,13 @@ class EngramConfig:
     rows on the host instead of allocating the table. Takes precedence over
     cpu_offload."""
 
+    disk_offload_warm: bool | None = None
+    """With disk_offload, read the PLE bytes of the checkpoint files once, in
+    file order, at load time, so that the first steps' row reads find them in
+    the page cache instead of reading the disk at random. Adds the time of one
+    sequential pass over the tables to startup. Defaults to enabled on Windows
+    and disabled elsewhere."""
+
     embedding_across_dp: bool = False
     """Shard embeddings across TP and all DP ranks when enabled.
     Otherwise, each DP rank has a separate TP-sharded embedding replica."""
@@ -172,6 +179,8 @@ class EngramConfig:
                 raise ValueError(
                     "disk_offload requires a Qwen4Exp model on CUDA or XPU"
                 )
+        elif self.disk_offload_warm is not None:
+            raise ValueError("disk_offload_warm requires disk_offload")
         if self.peer_group_size and field not in _PEER_GROUP_FIELDS:
             raise ValueError(
                 "peer_group_size requires a model with Engram pool support"
@@ -255,7 +264,9 @@ class EngramConfig:
     def compile_factors(self) -> CompileFactors:
         """Hash settings that affect embedding execution and graph structure."""
         # The store only matters at startup; a per-launch path must not
-        # invalidate the compile cache.
+        # invalidate the compile cache. Warming the page cache only changes
+        # how long loading takes.
         return get_compile_factors(
-            self, {"peer_group_store", "peer_group_rdma_inflight"}
+            self,
+            {"peer_group_store", "peer_group_rdma_inflight", "disk_offload_warm"},
         )
