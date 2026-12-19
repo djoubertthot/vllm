@@ -53,6 +53,15 @@ install(CODE "set(CMAKE_INSTALL_LOCAL_ONLY FALSE)" ALL_COMPONENTS)
 install(CODE "set(OLD_CMAKE_INSTALL_PREFIX \"\${CMAKE_INSTALL_PREFIX}\")" ALL_COMPONENTS)
 install(CODE "set(CMAKE_INSTALL_PREFIX \"\${CMAKE_INSTALL_PREFIX}/vllm/\")" ALL_COMPONENTS)
 
+# Windows: the vendored CUTLASS is patched in place (below). Hide that from
+# `git status` so FetchContent can still move the checkout to a new GIT_TAG.
+set(_vfa_checkout "${FETCHCONTENT_BASE_DIR}/vllm-flash-attn-src")
+if(MSVC AND NOT VLLM_FLASH_ATTN_SRC_DIR AND EXISTS "${_vfa_checkout}/.git")
+  execute_process(
+    COMMAND git config submodule.csrc/cutlass.ignore dirty
+    WORKING_DIRECTORY "${_vfa_checkout}")
+endif()
+
 # Fetch the vllm-flash-attn library
 FetchContent_MakeAvailable(vllm-flash-attn)
 message(STATUS "vllm-flash-attn is available at ${vllm-flash-attn_SOURCE_DIR}")
