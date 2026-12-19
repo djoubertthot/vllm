@@ -871,6 +871,7 @@ def test_segmented_region_maps_files_back_to_back(iid, monkeypatch):
     assert not any(os.path.exists(path) for path, _, _ in segments)
 
 
+@POSIX_ONLY
 def test_segment_creation_failure_removes_partial_segments(iid, monkeypatch):
     """A failed segment truncate must close its fd and remove every pathname."""
     monkeypatch.setattr(region_module, "_MIN_SEGMENT_BYTES", PAGE_SIZE)
@@ -915,6 +916,7 @@ def test_segment_creation_failure_removes_partial_segments(iid, monkeypatch):
     )
 
 
+@POSIX_ONLY
 @pytest.mark.parametrize("num_segments", [1, 3])
 def test_region_is_left_out_of_core_dumps(iid, monkeypatch, num_segments):
     """Every mapping of the region, segment files included, is skipped by
@@ -937,7 +939,7 @@ def test_region_is_left_out_of_core_dumps(iid, monkeypatch, num_segments):
         region.cleanup()
 
 
-@pytest.mark.parametrize("num_segments", [1, 3])
+@pytest.mark.parametrize("num_segments", [1, pytest.param(3, marks=POSIX_ONLY)])
 def test_single_chunk_segments_preserve_shared_canonical_views(
     iid, monkeypatch, num_segments
 ):
@@ -1115,6 +1117,7 @@ def test_cleanup_non_creator_all_effects(iid):
         _cleanup_file(path)
 
 
+@POSIX_ONLY
 def test_no_barrier_unlink_owner_failure_removes_joined_path(iid, monkeypatch):
     """A failed non-owner preserves the caller's file for the terminal owner."""
     initializer = _make_region(iid, unlink_owner=False)
@@ -1503,6 +1506,7 @@ def test_base_tensor_failure_after_barrier_aborts_region(iid, monkeypatch):
     assert not os.path.exists(path)
 
 
+@POSIX_ONLY
 def test_unlink_owner_tolerates_path_removed_by_peer(iid):
     """An already-unlinked path is a successful ownership handoff."""
     path = f"/dev/shm/vllm_offload_{iid}.mmap"
@@ -1547,6 +1551,7 @@ def test_join_only_maps_an_existing_file(iid, tmp_path, monkeypatch):
         assert path.exists()
 
 
+@POSIX_ONLY
 @pytest.mark.parametrize("barrier", [None, lambda: None], ids=["no-barrier", "barrier"])
 def test_joiner_owner_unlinks_ready_file(iid, tmp_path, monkeypatch, barrier):
     """The designated owner must unlink even if the creator has already exited."""
@@ -1559,6 +1564,7 @@ def test_joiner_owner_unlinks_ready_file(iid, tmp_path, monkeypatch, barrier):
         assert not path.exists()
 
 
+@POSIX_ONLY
 def test_joiner_preserves_replacement_after_open(iid, tmp_path, monkeypatch):
     """Once the opened file is fully sized, a replacement at the same path
     must survive the owner's unlink."""

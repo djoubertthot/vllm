@@ -239,7 +239,9 @@ class SharedOffloadRegion:
         self.total_size_bytes = self.num_chunks * self._row_stride
         self.cpu_page_size = cpu_page_size
 
-        default_root = tempfile.gettempdir() if os.name == "nt" else SHM_PATH
+        default_root = SHM_PATH
+        if os.name == "nt" and not os.path.isdir(SHM_PATH):
+            default_root = tempfile.gettempdir()
         self.mmap_path = mmap_path or os.path.join(
             default_root, f"vllm_offload_{engine_id}.mmap"
         )
